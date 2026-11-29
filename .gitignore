@@ -1,0 +1,18 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies and logs
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Local PDFs may be copyrighted or too large for Git
+pdfs/*.pdf
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/

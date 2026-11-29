@@ -1,4 +1,5 @@
 require("dotenv").config();
+
 const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
@@ -7,52 +8,100 @@ const jwt = require("jsonwebtoken");
 const fs = require("fs");
 const path = require("path");
 
-const app = express();
-const PORT = 5000;
+const PORT = Number(process.env.PORT || 5000);
+const MONGODB_URI = process.env.MONGODB_URI;
 const JWT_SECRET = process.env.JWT_SECRET;
+const DEMO_TOP_UP_ENABLED = process.env.ENABLE_DEMO_TOKEN_TOP_UP === "true";
 
-// Connect to MongoDB
-mongoose
-  .connect(process.env.MONGODB_URI)
-  .then(() => console.log("✅ Connected to MongoDB"))
-  .catch((err) => {
-    console.error("❌ MongoDB connection error:", err.message);
-    process.exit(1);
-  });
+if (!MONGODB_URI) {
+  throw new Error("MONGODB_URI is required. Copy .env.example to .env and configure it.");
+}
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+  throw new Error("JWT_SECRET must contain at least 32 characters. Generate a unique random secret.");
+}
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new Error("PORT must be a valid TCP port.");
+}
 
-app.use(cors());
-app.use(express.json());
+const defaultOrigins = [
+  "http://localhost:5000",
+  "http://127.0.0.1:5000",
+  "http://localhost:5500",
+  "http://127.0.0.1:5500",
+];
+const allowedOrigins = new Set(
+  (process.env.FRONTEND_ORIGINS || defaultOrigins.join(","))
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
 
-// --- JWT Middleware ---
+const app = express();
+app.disable("x-powered-by");
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.has(origin)) {
+        return callback(null, true);
+      }
+      const error = new Error("Origin is not allowed by CORS.");
+      error.status = 403;
+      return callback(error);
+    },
+    exposedHeaders: ["X-Remaining-Tokens"],
+  })
+);
+app.use(express.json({ limit: "10kb" }));
+
 const authMiddleware = (req, res, next) => {
-  const token = req.header("Authorization");
-  if (!token) return res.status(401).json({ message: "No token provided" });
+  const authorization = req.get("authorization") || "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    return res.status(401).json({ msg: "A Bearer access token is required." });
+  }
+
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = decoded;
-    next();
+    req.user = jwt.verify(match[1], JWT_SECRET, {
+      issuer: "cloud-digital-library",
+      audience: "cloud-digital-library-users",
+    });
+    return next();
   } catch {
-    res.status(401).json({ message: "Invalid token" });
+    return res.status(401).json({ msg: "The access token is invalid or expired." });
   }
 };
 
-// --- Models ---
-const userSchema = new mongoose.Schema({
-  username: { type: String, unique: true, required: true, minlength: 3 },
-  password: { type: String, required: true, minlength: 6 },
-  tokens: { type: Number, default: 0 },
-});
+const userSchema = new mongoose.Schema(
+  {
+    username: {
+      type: String,
+      unique: true,
+      required: true,
+      minlength: 3,
+      maxlength: 32,
+      trim: true,
+      lowercase: true,
+      match: /^[a-z0-9_.-]+$/,
+    },
+    password: { type: String, required: true },
+    tokens: { type: Number, default: 0, min: 0 },
+  },
+  { timestamps: true }
+);
 const User = mongoose.model("User", userSchema);
 
-const bookSchema = new mongoose.Schema({
-  title: { type: String, required: true },
-  author: { type: String, required: true },
-  genre: String,
-  coverImage: String,
-  isPremium: { type: Boolean, default: false },
-  previewContent: { type: String, required: true },
-  pdfPath: { type: String, default: null },
-});
+const bookSchema = new mongoose.Schema(
+  {
+    title: { type: String, required: true, trim: true },
+    author: { type: String, required: true, trim: true },
+    genre: { type: String, default: "" },
+    coverImage: { type: String, default: "" },
+    isPremium: { type: Boolean, default: false },
+    previewContent: { type: String, required: true },
+    pdfPath: { type: String, default: null },
+  },
+  { timestamps: true }
+);
 const Book = mongoose.model("Book", bookSchema);
 
 // --- Seed Books ---
@@ -964,102 +1013,206 @@ const seedBooks = async () => {
   console.log("✅ Seeded 5 premium (PDF) + 95 preview books");
 };
 
-// --- Routes ---
+
+const normalizeUsername = (username) =>
+  typeof username === "string" ? username.trim().toLowerCase() : "";
+
+const isValidCredentials = (username, password) =>
+  /^[a-z0-9_.-]{3,32}$/.test(username) &&
+  typeof password === "string" &&
+  password.length >= 8 &&
+  password.length <= 128;
+
+const safeDownloadFilename = (title) => {
+  const safe = String(title || "book").replace(/[\\/?%*:|"<>]/g, "_").trim();
+  return (safe || "book") + ".pdf";
+};
+
+app.get("/api/health", (req, res) => {
+  const databaseReady = mongoose.connection.readyState === 1;
+  res.status(databaseReady ? 200 : 503).json({
+    status: databaseReady ? "ok" : "starting",
+    database: databaseReady ? "connected" : "disconnected",
+  });
+});
+
+app.get("/api/config", (req, res) => {
+  res.json({ demoTokenTopUpEnabled: DEMO_TOP_UP_ENABLED });
+});
+
 app.post("/api/register", async (req, res) => {
+  const username = normalizeUsername(req.body?.username);
+  const password = req.body?.password;
+  if (!isValidCredentials(username, password)) {
+    return res.status(400).json({
+      msg: "Use a 3–32 character username (letters, numbers, _, ., or -) and a password of 8–128 characters.",
+    });
+  }
+
   try {
-    const { username, password } = req.body;
-    if (!username || !password || username.length < 3 || password.length < 6) {
-      return res.status(400).json({ msg: "Invalid input" });
+    const hash = await bcrypt.hash(password, 12);
+    await User.create({ username, password: hash });
+    return res.status(201).json({ msg: "Account created. Please log in." });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({ msg: "That username is already registered." });
     }
-    if (await User.findOne({ username })) {
-      return res.status(400).json({ msg: "Username exists" });
-    }
-    const hash = await bcrypt.hash(password, 10);
-    await User.create({ username, password: hash, tokens: 0 });
-    res.status(201).json({ msg: "Registered! Please login." });
-  } catch (err) {
-    res.status(500).json({ msg: "Registration failed" });
+    console.error("Registration failed:", error.message);
+    return res.status(500).json({ msg: "Registration failed." });
   }
 });
 
 app.post("/api/login", async (req, res) => {
+  const username = normalizeUsername(req.body?.username);
+  const password = req.body?.password;
+  if (!username || typeof password !== "string") {
+    return res.status(400).json({ msg: "Enter a username and password." });
+  }
+
   try {
-    const { username, password } = req.body;
     const user = await User.findOne({ username });
     if (!user || !(await bcrypt.compare(password, user.password))) {
-      return res.status(400).json({ msg: "Invalid credentials" });
+      return res.status(401).json({ msg: "Invalid username or password." });
     }
-    const token = jwt.sign({ id: user._id }, JWT_SECRET, { expiresIn: "24h" });
-    res.json({ token, username: user.username, tokens: user.tokens });
-  } catch {
-    res.status(500).json({ msg: "Login failed" });
+
+    const token = jwt.sign({ id: user._id.toString() }, JWT_SECRET, {
+      expiresIn: "2h",
+      issuer: "cloud-digital-library",
+      audience: "cloud-digital-library-users",
+    });
+    return res.json({ token, username: user.username, tokens: user.tokens });
+  } catch (error) {
+    console.error("Login failed:", error.message);
+    return res.status(500).json({ msg: "Login failed." });
   }
 });
 
-app.get("/api/books", async (req, res) => {
+app.get("/api/me", authMiddleware, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select("username tokens");
+    if (!user) {
+      return res.status(404).json({ msg: "User account not found." });
+    }
+    return res.json({ username: user.username, tokens: user.tokens });
+  } catch (error) {
+    console.error("Account lookup failed:", error.message);
+    return res.status(500).json({ msg: "Could not load account details." });
+  }
+});
+
+app.get("/api/books", authMiddleware, async (req, res) => {
   try {
     const books = await Book.find(
       {},
       "title author genre coverImage isPremium previewContent"
-    );
-    res.json(books);
-  } catch {
-    res.status(500).json({ msg: "Failed to load books" });
+    ).sort({ title: 1 });
+    return res.json(books);
+  } catch (error) {
+    console.error("Book listing failed:", error.message);
+    return res.status(500).json({ msg: "Could not load books." });
   }
 });
 
-// ✅ CORRECT: Define /pdf route ONCE, OUTSIDE seedBooks
 app.get("/api/books/:id/pdf", authMiddleware, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ msg: "Invalid book ID." });
+  }
+
   try {
     const book = await Book.findById(req.params.id);
     if (!book || !book.isPremium || !book.pdfPath) {
-      return res.status(404).json({ msg: "Book not available as PDF" });
-    }
-    const user = await User.findById(req.user.id);
-    if (!user) return res.status(404).json({ msg: "User not found" });
-    if (user.tokens < 20) {
-      return res.status(403).json({ msg: "Not enough tokens" });
-    }
-    user.tokens -= 20;
-    await user.save();
-
-    const pdfPath = path.join(__dirname, "pdfs", book.pdfPath);
-    if (!fs.existsSync(pdfPath)) {
-      return res.status(404).json({ msg: "PDF file missing on server" });
+      return res.status(404).json({ msg: "This book has no downloadable PDF." });
     }
 
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="${book.title.replace(/[/\\?%*:|"<>]/g, "_")}.pdf"`
+    const pdfRoot = path.resolve(__dirname, "pdfs");
+    const pdfPath = path.resolve(pdfRoot, book.pdfPath);
+    if (!pdfPath.startsWith(pdfRoot + path.sep)) {
+      return res.status(404).json({ msg: "PDF file is unavailable." });
+    }
+    try {
+      await fs.promises.access(pdfPath, fs.constants.R_OK);
+    } catch {
+      return res.status(404).json({ msg: "PDF file is not installed on this server." });
+    }
+
+    const user = await User.findOneAndUpdate(
+      { _id: req.user.id, tokens: { $gte: 20 } },
+      { $inc: { tokens: -20 } },
+      { new: true }
     );
-    fs.createReadStream(pdfPath).pipe(res);
-  } catch (err) {
-    console.error("PDF download error:", err);
-    res.status(500).json({ msg: "Error downloading PDF" });
+    if (!user) {
+      const accountExists = await User.exists({ _id: req.user.id });
+      return res
+        .status(accountExists ? 403 : 401)
+        .json({ msg: accountExists ? "Not enough demo tokens." : "User account not found." });
+    }
+
+    res.setHeader("X-Remaining-Tokens", String(user.tokens));
+    return res.download(pdfPath, safeDownloadFilename(book.title), (error) => {
+      if (error) {
+        console.error("PDF download failed:", error.message);
+        if (!res.headersSent) {
+          res.status(500).json({ msg: "PDF download failed." });
+        }
+      }
+    });
+  } catch (error) {
+    console.error("PDF request failed:", error.message);
+    return res.status(500).json({ msg: "Could not download this PDF." });
   }
 });
 
-app.post("/api/buy-tokens", authMiddleware, async (req, res) => {
+app.post("/api/demo-tokens", authMiddleware, async (req, res) => {
+  if (!DEMO_TOP_UP_ENABLED) {
+    return res.status(404).json({ msg: "Demo token top-ups are disabled." });
+  }
+
   try {
-    const user = await User.findById(req.user.id);
-    user.tokens += 100;
-    await user.save();
-    res.json({ tokens: user.tokens });
-  } catch {
-    res.status(500).json({ msg: "Token purchase failed" });
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      { $inc: { tokens: 100 } },
+      { new: true }
+    ).select("tokens");
+    if (!user) {
+      return res.status(404).json({ msg: "User account not found." });
+    }
+    return res.json({ tokens: user.tokens });
+  } catch (error) {
+    console.error("Demo token top-up failed:", error.message);
+    return res.status(500).json({ msg: "Could not add demo tokens." });
   }
 });
 
-// Serve frontend HTML file
 app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, "index.html"));
 });
 
-// ✅ Start server AFTER defining all routes
-seedBooks().then(() => {
-  app.listen(PORT, () =>
-    console.log(`🚀 Server running on http://localhost:${PORT}`)
-  );
+app.use((error, req, res, next) => {
+  if (res.headersSent) {
+    return next(error);
+  }
+  const status = error.status === 403 ? 403 : 500;
+  if (status === 500) {
+    console.error("Unhandled request error:", error.message);
+  }
+  return res.status(status).json({
+    msg: status === 403 ? "This website origin is not allowed." : "Internal server error.",
+  });
 });
 
+async function startServer() {
+  await mongoose.connect(MONGODB_URI);
+  await seedBooks();
+  return app.listen(PORT, () => {
+    console.log("Cloud Digital Library API listening on port " + PORT);
+  });
+}
+
+if (require.main === module) {
+  startServer().catch((error) => {
+    console.error("Could not start the server:", error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { app, startServer, User, Book };

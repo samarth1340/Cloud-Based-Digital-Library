@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>Cloud Digital Library</title>
+  <meta name="api-base-url" content="">
   <style>
     body { font-family: 'Segoe UI', sans-serif; background: #f8fafc; margin:0; }
     .header {
@@ -53,7 +54,7 @@
     .btn-download { background: #10b981; color: white; }
     .btn-buy { background: #8b5cf6; color: white; }
     .btn-logout { background: #ef4444; color: white; }
-    .token-badge { 
+          ' <span class="token-badge">' + tokens + ' demo tokens</span>' +
       background: #10b981; 
       padding: 4px 12px; 
       border-radius: 20px; 
@@ -81,6 +82,13 @@
       margin: 8px 0; 
       border: 1px solid #ddd; 
       border-radius: 6px; 
+    }
+    @media (max-width: 640px) {
+      .header { padding: 16px; flex-wrap: wrap; gap: 12px; }
+      .search-container { padding: 0 16px; flex-direction: column; }
+      .search-container input, .search-container select { width: 100%; box-sizing: border-box; }
+      .books { padding: 16px; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
+      .modal-content { width: calc(100% - 32px); box-sizing: border-box; }
     }
   </style>
 </head>
@@ -127,197 +135,261 @@
   </div>
 
   <script>
+    const apiBase = (document.querySelector('meta[name="api-base-url"]')?.content || "").replace(/\/+$/, "");
+    const API = apiBase + "/api";
     let isLogin = true;
-    const API = 'http://localhost:5000/api';
     let allBooks = [];
+    let demoTokenTopUpEnabled = false;
 
-    // Auth
-    function showAuth() { document.getElementById('authModal').style.display = 'flex'; }
-    function hideAuth() { document.getElementById('authModal').style.display = 'none'; }
+    const getToken = () => localStorage.getItem("token");
+    const authHeaders = () => {
+      const token = getToken();
+      return token ? { Authorization: "Bearer " + token } : {};
+    };
+    const escapeHtml = (value) =>
+      String(value ?? "").replace(/[&<>"']/g, (character) => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+      })[character]);
+
+    async function requestJson(path, options = {}) {
+      const response = await fetch(API + path, options);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.msg || "Request failed (" + response.status + ").");
+      }
+      return data;
+    }
+
+    function showAuth() { document.getElementById("authModal").style.display = "flex"; }
+    function hideAuth() { document.getElementById("authModal").style.display = "none"; }
+
     function toggleMode() {
       isLogin = !isLogin;
-      document.getElementById('authTitle').textContent = isLogin ? 'Login' : 'Register';
-      document.getElementById('authBtnText').textContent = isLogin ? 'Login' : 'Register';
-      document.getElementById('modeText').textContent = isLogin ? 'Register' : 'Login';
+      document.getElementById("authTitle").textContent = isLogin ? "Login" : "Register";
+      document.getElementById("authBtnText").textContent = isLogin ? "Login" : "Register";
+      document.getElementById("modeText").textContent = isLogin ? "Register" : "Login";
+      document.getElementById("password").minLength = isLogin ? 1 : 8;
+      document.getElementById("password").placeholder = isLogin ? "Password" : "Password (min 8 characters)";
+    }
+
+    function clearSession() {
+      localStorage.removeItem("token");
+      localStorage.removeItem("username");
+      localStorage.removeItem("tokens");
     }
 
     async function handleAuth() {
-      const username = document.getElementById('username').value;
-      const password = document.getElementById('password').value;
-      if (!username || !password || username.length < 3 || password.length < 6) {
-        alert('Invalid input');
+      const username = document.getElementById("username").value.trim();
+      const password = document.getElementById("password").value;
+      if (username.length < 3 || password.length < (isLogin ? 1 : 8)) {
+        alert(isLogin ? "Enter your username and password." : "Use a username with at least 3 characters and a password with at least 8.");
         return;
       }
-      const res = await fetch(`${API}/${isLogin ? 'login' : 'register'}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password })
-      });
-      const data = await res.json();
-      if (res.ok) {
+
+      try {
+        const data = await requestJson("/" + (isLogin ? "login" : "register"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password })
+        });
+
         if (isLogin) {
-          localStorage.setItem('token', data.token);
-          localStorage.setItem('username', data.username);
-          localStorage.setItem('tokens', data.tokens);
-          updateUI();
-          loadBooks();
+          localStorage.setItem("token", data.token);
+          localStorage.setItem("username", data.username);
+          localStorage.setItem("tokens", String(data.tokens));
           hideAuth();
+          updateUI();
         } else {
-          alert('✅ Registered! Please login.');
+          alert(data.msg);
           toggleMode();
         }
-      } else {
-        alert('❌ ' + data.msg);
+      } catch (error) {
+        alert(error.message);
       }
     }
 
-    // Books
-    async function loadBooks() {
-      const token = localStorage.getItem('token');
-      if (!token) {
-        document.getElementById('bookGrid').innerHTML = '<p>🔑 Please login to view books.</p>';
+    async function restoreSession() {
+      if (!getToken()) {
+        updateUI();
         return;
       }
-      const res = await fetch(`${API}/books`, { headers: { Authorization: token } });
-      const books = await res.json();
-      allBooks = books;
-      renderBooks(books);
+      try {
+        const user = await requestJson("/me", { headers: authHeaders() });
+        localStorage.setItem("username", user.username);
+        localStorage.setItem("tokens", String(user.tokens));
+      } catch {
+        clearSession();
+      }
+      updateUI();
+    }
+
+    async function loadBooks() {
+      const grid = document.getElementById("bookGrid");
+      if (!getToken()) {
+        document.getElementById("bookGrid").textContent = "Please log in to access the library.";
+        return;
+      }
+      grid.textContent = "Loading books...";
+      try {
+        allBooks = await requestJson("/books", { headers: authHeaders() });
+        renderBooks(allBooks);
+      } catch (error) {
+        if (error.message.includes("access token")) {
+          clearSession();
+          updateUI();
+          return;
+        }
+        grid.textContent = error.message;
+      }
+    }
+
+    function safeImageUrl(value) {
+      try {
+        const url = new URL(value || "", window.location.href);
+        return url.protocol === "http:" || url.protocol === "https:"
+          ? url.href
+          : "https://placehold.co/200x300/60a5fa/fff?text=Book";
+      } catch {
+        return "https://placehold.co/200x300/60a5fa/fff?text=Book";
+      }
     }
 
     function renderBooks(books) {
-      if (books.length === 0) {
-        document.getElementById('bookGrid').innerHTML = '<p>No books match your search.</p>';
+      const grid = document.getElementById("bookGrid");
+      if (!books.length) {
+        grid.textContent = "No books match your search.";
         return;
       }
-      
-      document.getElementById('bookGrid').innerHTML = books.map(book => `
-        <div class="book">
-          <img src="${book.coverImage}" alt="${book.title}" />
-          <div class="book-content">
-            <h3>${book.title}</h3>
-            <p><b>${book.author}</b> • ${book.genre}</p>
-            <p>${book.previewContent}</p>
-            ${book.isPremium 
-              ? `<button class="btn btn-download" onclick="downloadBook('${book._id}')">⬇ Download (20 Tokens)</button>`
-              : `<button class="btn" disabled>Preview Only</button>`}
-          </div>
-        </div>
-      `).join('');
+
+      grid.innerHTML = books.map((book) => {
+        const id = escapeHtml(book._id);
+        const image = escapeHtml(safeImageUrl(book.coverImage));
+        const title = escapeHtml(book.title);
+        const author = escapeHtml(book.author);
+        const genre = escapeHtml(book.genre || "");
+        const preview = escapeHtml(book.previewContent);
+        const action = book.isPremium
+          ? '<button class="btn btn-download" data-download-id="' + id + '">Download (20 demo tokens)</button>'
+          : '<button class="btn" disabled>Preview only</button>';
+        return '<article class="book">' +
+          '<img src="' + image + '" alt="' + title + '" loading="lazy">' +
+          '<div class="book-content"><h3>' + title + '</h3>' +
+          '<p><b>' + author + '</b> | ' + genre + '</p>' +
+          '<p>' + preview + '</p>' + action + '</div></article>';
+      }).join("");
+
+      grid.querySelectorAll("[data-download-id]").forEach((button) => {
+        button.addEventListener("click", () => downloadBook(button.dataset.downloadId));
+      });
     }
 
     function filterBooks() {
-      const searchTerm = document.getElementById('searchInput').value.toLowerCase();
-      const genreFilter = document.getElementById('genreFilter').value;
-      
-      const filtered = allBooks.filter(book => {
-        const matchesSearch = 
-          book.title.toLowerCase().includes(searchTerm) || 
-          book.author.toLowerCase().includes(searchTerm);
+      const searchTerm = document.getElementById("searchInput").value.trim().toLowerCase();
+      const genreFilter = document.getElementById("genreFilter").value;
+      const filtered = allBooks.filter((book) => {
+        const title = String(book.title || "").toLowerCase();
+        const author = String(book.author || "").toLowerCase();
+        const matchesSearch = title.includes(searchTerm) || author.includes(searchTerm);
         const matchesGenre = genreFilter ? book.genre === genreFilter : true;
         return matchesSearch && matchesGenre;
       });
-      
       renderBooks(filtered);
     }
 
-    // PDF Download
     async function downloadBook(id) {
-      const token = localStorage.getItem("token");
-      if(!token){ 
-        showAuth(); 
-        return; 
-      }
-
-      const xhr = new XMLHttpRequest();
-      xhr.open("GET", `${API}/books/${id}/pdf`, true);
-      xhr.setRequestHeader("Authorization", token);
-      xhr.responseType = "blob";
-
-      xhr.onload = function() {
-        if (xhr.status === 200) {
-          // Get book title for filename
-          const book = allBooks.find(b => b._id === id);
-          const title = book ? book.title : "Book";
-          const safeTitle = title.replace(/[/\\?%*:|"<>]/g, '_');
-          const filename = `${safeTitle}.pdf`;
-
-          const url = window.URL.createObjectURL(xhr.response);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = filename;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          window.URL.revokeObjectURL(url);
-
-          // Update tokens locally
-          let tokens = parseInt(localStorage.getItem("tokens")) || 0;
-          tokens -= 20;
-          localStorage.setItem("tokens", tokens);
-          updateUI();
-          alert(`✅ Downloaded: ${filename}\nRemaining Tokens: ${tokens}`);
-        } else {
-          alert("❌ Download failed. Check console for details.");
+      try {
+        const response = await fetch(API + "/books/" + encodeURIComponent(id) + "/pdf", {
+          headers: authHeaders()
+        });
+        if (!response.ok) {
+          const error = await response.json().catch(() => ({}));
+          throw new Error(error.msg || "Download failed (" + response.status + ").");
         }
-      };
 
-      xhr.onerror = function() {
-        alert("❌ Network error. Please ensure backend is running.");
-      };
+        const blob = await response.blob();
+        const book = allBooks.find((item) => item._id === id);
+        const safeTitle = String(book?.title || "Book").replace(/[\\/?%*:|"<>]/g, "_");
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = safeTitle + ".pdf";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
 
-      xhr.send();
+        const remainingTokens = response.headers.get("X-Remaining-Tokens");
+        if (remainingTokens !== null) {
+          localStorage.setItem("tokens", remainingTokens);
+        }
+        updateUI();
+      } catch (error) {
+        alert(error.message);
+      }
     }
 
-    // User
     function updateUI() {
-      const user = localStorage.getItem('username');
-      const tokens = localStorage.getItem('tokens') || 0;
-      const panel = document.getElementById('userPanel');
-      const searchContainer = document.getElementById('searchContainer');
-      
-      if (user) {
-        panel.innerHTML = `
-          👋 ${user} <span class="token-badge">🎟 ${tokens} Tokens</span>
-          <button class="btn btn-buy" onclick="buyTokens()">Buy 100 Tokens</button>
-          <button class="btn btn-logout" onclick="logout()">Logout</button>
-        `;
-        searchContainer.style.display = 'block'; // Show search after login
+      const user = localStorage.getItem("username");
+      const tokens = Number.parseInt(localStorage.getItem("tokens") || "0", 10);
+      const panel = document.getElementById("userPanel");
+      const searchContainer = document.getElementById("searchContainer");
+
+      if (user && getToken()) {
+        panel.innerHTML =
+          'Welcome, ' + escapeHtml(user) +
+          ' <span class="token-badge">' + tokens + ' demo tokens</span>' +
+          (demoTokenTopUpEnabled
+            ? ' <button class="btn btn-buy" id="demoTokensButton">Add 100 demo tokens</button>'
+            : '') +
+          ' <button class="btn btn-logout" id="logoutButton">Logout</button>';
+        document.getElementById("logoutButton").addEventListener("click", logout);
+        if (demoTokenTopUpEnabled) {
+          document.getElementById("demoTokensButton").addEventListener("click", addDemoTokens);
+        }
+        searchContainer.style.display = "block";
         loadBooks();
       } else {
-        panel.innerHTML = `<button class="btn btn-login" onclick="showAuth()">Login</button>`;
-        searchContainer.style.display = 'none'; // Hide search when logged out
-        document.getElementById('bookGrid').innerHTML = '<p>🔑 Please login to access the library.</p>';
+        panel.innerHTML = '<button class="btn btn-login" id="loginButton">Login</button>';
+        document.getElementById("loginButton").addEventListener("click", showAuth);
+        searchContainer.style.display = "none";
+        document.getElementById("bookGrid").textContent = "Please log in to access the library.";
       }
     }
 
-    async function buyTokens() {
-      const token = localStorage.getItem('token');
-      if (!token) {
-        showAuth();
-        return;
-      }
-      const res = await fetch(`${API}/buy-tokens`, {
-        method: 'POST',
-        headers: { Authorization: token }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        localStorage.setItem('tokens', data.tokens);
+    async function addDemoTokens() {
+      try {
+        const data = await requestJson("/demo-tokens", {
+          method: "POST",
+          headers: authHeaders()
+        });
+        localStorage.setItem("tokens", String(data.tokens));
         updateUI();
-        alert('✅ 100 tokens added!');
-      } else {
-        const error = await res.json();
-        alert('❌ ' + error.msg);
+      } catch (error) {
+        alert(error.message);
       }
     }
 
     function logout() {
-      localStorage.clear();
+      clearSession();
+      allBooks = [];
       updateUI();
     }
 
-    // Init
-    updateUI();
+    async function initialize() {
+      try {
+        const config = await requestJson("/config");
+        demoTokenTopUpEnabled = config.demoTokenTopUpEnabled === true;
+      } catch {
+        // The API will show a useful network error when the user attempts to sign in.
+      }
+      await restoreSession();
+    }
+
+    initialize();
   </script>
 </body>
 </html>
