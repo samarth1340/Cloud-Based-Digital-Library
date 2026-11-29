@@ -1,6 +1,6 @@
 # Cloud-Based Digital Library
 
-A student portfolio project built with Node.js, Express, MongoDB, and a static HTML frontend. It demonstrates account registration, password hashing, JWT-based API access, catalogue browsing, and a clearly labelled demo-token download flow.
+A student portfolio project built with Node.js, Express, MongoDB, and a static HTML frontend. It demonstrates account registration, password hashing, JWT-based API access, catalogue browsing, book detail previews, and a clearly labelled demo-token download flow.
 
 ## Local setup (Windows PowerShell)
 
